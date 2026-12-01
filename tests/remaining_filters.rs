@@ -8,7 +8,7 @@ mod common;
 use datafusion::arrow::array::Int32Array;
 use datafusion::datasource::provider_as_source;
 use datafusion::error::Result;
-use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableScanBuilder};
 use datafusion::prelude::{col, lit};
 use datafusion_index_provider::types::UnionMode;
 
@@ -26,14 +26,12 @@ async fn scan_ids_projected(
 ) -> Result<Vec<i32>> {
     let expected_columns = projection.as_ref().map(Vec::len);
     let (ctx, provider) = common::setup_test_env_with_provider(mode);
-    let plan = LogicalPlanBuilder::scan_with_filters_fetch(
-        "employees",
-        provider_as_source(provider),
-        projection,
-        filters,
-        fetch,
-    )?
-    .build()?;
+    let table_scan = TableScanBuilder::new("employees", provider_as_source(provider))
+        .with_projection(projection)
+        .with_filters(filters)
+        .with_fetch(fetch)
+        .build()?;
+    let plan = LogicalPlanBuilder::table_scan(table_scan)?.build()?;
     let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
 
     let mut ids = Vec::new();

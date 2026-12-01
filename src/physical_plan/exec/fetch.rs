@@ -681,9 +681,9 @@ mod tests {
     use datafusion::common::Statistics;
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::{col, lit};
+    use datafusion::physical_plan::aggregates::GroupClusteringMode;
     use datafusion::physical_plan::joins::HashJoinExec;
     use datafusion::physical_plan::memory::MemoryStream;
-    use datafusion::physical_plan::InputOrderMode;
     use datafusion::prelude::SessionContext;
     use std::any::Any;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1616,7 +1616,7 @@ mod tests {
             .input
             .downcast_ref::<AggregateExec>()
             .expect("OR input should be an AggregateExec");
-        assert_eq!(agg.input_order_mode(), &InputOrderMode::Linear);
+        assert_eq!(agg.group_clustering_mode(), &GroupClusteringMode::None);
         let union = agg.input();
         assert_eq!(union.name(), "SequentialUnionExec");
         assert!(union.properties().output_ordering().is_none());

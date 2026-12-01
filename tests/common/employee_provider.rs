@@ -105,7 +105,7 @@ impl TableProvider for EmployeeTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -150,7 +150,7 @@ impl EmployeeTableProvider {
     async fn scan_with_indexes(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         remaining_filters: &[Expr],
         limit: Option<usize>,
         indexes: &[IndexFilter],
@@ -175,7 +175,7 @@ impl EmployeeTableProvider {
     async fn scan_with_table(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _remaining_filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
