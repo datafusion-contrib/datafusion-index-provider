@@ -98,7 +98,7 @@ impl TableProvider for MyTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -243,8 +243,8 @@ The test suite includes:
 
 ## Compatibility
 
-- **DataFusion**: 55.x
-- **Rust**: 1.94+ (MSRV)
+- **DataFusion**: 56.x
+- **Rust**: 1.95+ (MSRV)
 - **Arrow**: Compatible with DataFusion's Arrow version
 
 ## Architecture Details
