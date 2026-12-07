@@ -1,0 +1,40 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Release-plz configuration
+[workspace]
+# Only release when merging a release PR, not on every push to main
+release_always = false
+
+# Enable git releases with draft mode
+git_release_enable = true
+git_release_draft = true
+
+# Create draft pull requests for review
+pr_draft = true
+
+# Add release label to PRs for easy identification
+pr_labels = ["release"]
+
+# Enable changelog updates
+changelog_update = true
+
+# Update dependencies during release
+dependencies_update = true
+
+# Disable semver checks
+semver_check = false
