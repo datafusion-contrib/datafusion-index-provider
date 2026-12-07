@@ -151,7 +151,7 @@ impl Index for AgeIndex {
             None,
         )?))
     }
-    fn statistics(&self) -> Statistics {
+    fn statistics(&self, _filters: &[Expr]) -> Statistics {
         Statistics::new_unknown(self.index_schema().as_ref())
     }
 }

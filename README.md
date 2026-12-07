@@ -51,7 +51,7 @@ impl Index for MyIndex {
         // or an error for a filter you cannot evaluate (never ignore it)
     }
 
-    fn statistics(&self) -> Statistics { /* index statistics */ }
+    fn statistics(&self, filters: &[Expr]) -> Statistics { /* estimated PKs matching `filters` */ }
 }
 ```
 

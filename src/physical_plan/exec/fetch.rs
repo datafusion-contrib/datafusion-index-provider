@@ -53,6 +53,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::limit::LocalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::PhysicalExpr;
 
@@ -173,6 +174,9 @@ impl RecordFetchExec {
     ///
     /// ## [`IndexFilter::And`] - Index Intersection via Joins
     /// Builds a left-deep tree of joins to intersect primary key values from multiple indexes.
+    /// Arms are ordered by estimated row count (from [`crate::physical_plan::Index::statistics`]), smallest first, so
+    /// the most selective arm is the hash join build side. Arms with an unknown estimate go last,
+    /// and ties keep query order.
     /// The joins are performed on all primary key columns to find rows that satisfy ALL conditions.
     /// Uses [`crate::physical_plan::joins::try_create_index_lookup_join`] which selects between
     /// `HashJoin` and `SortMergeJoin` based on input ordering.
@@ -235,7 +239,7 @@ impl RecordFetchExec {
                 Ok(Arc::new(exec))
             }
             IndexFilter::And(filters) => {
-                let mut plans = filters
+                let plans = filters
                     .iter()
                     .map(|f| Self::build_scan_exec(f, None, union_mode))
                     .collect::<Result<Vec<_>>>()?;
@@ -246,10 +250,33 @@ impl RecordFetchExec {
                     ));
                 }
 
-                let mut left = plans.remove(0);
-                let pk_schema = left.schema();
-                while !plans.is_empty() {
-                    let right = plans.remove(0);
+                // Taken in query order, before reordering, to keep the output schema stable.
+                let pk_schema = plans[0].schema();
+
+                // Most selective arm first: the left side is the hash join build side.
+                let context = StatisticsContext::new();
+                let mut estimated = plans
+                    .into_iter()
+                    .map(|plan| {
+                        let num_rows = context
+                            .compute(plan.as_ref(), &StatisticsArgs::new())?
+                            .num_rows;
+                        Ok((plan, num_rows))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // Stable sort: ties and unknown estimates keep query order.
+                estimated.sort_by_key(|(_, num_rows)| match num_rows.get_value() {
+                    Some(n) => (false, *n),
+                    None => (true, 0),
+                });
+                tracing::debug!(
+                    estimates = ?estimated.iter().map(|(_, n)| n).collect::<Vec<_>>(),
+                    "ordered AND arms by estimated row count"
+                );
+
+                let mut plans = estimated.into_iter().map(|(plan, _)| plan);
+                let mut left = plans.next().expect("checked non-empty above");
+                for right in plans {
                     let joined = try_create_index_lookup_join(left, right)?;
                     left = Self::project_to_pk_schema(joined, &pk_schema)?;
                 }
@@ -678,6 +705,7 @@ mod tests {
     use datafusion::arrow::array::UInt64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::stats::Precision;
     use datafusion::common::Statistics;
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::{col, lit};
@@ -699,6 +727,7 @@ mod tests {
         scan_called: Mutex<bool>,
         batches: Vec<RecordBatch>,
         ordered: bool,
+        num_rows: Precision<usize>,
     }
 
     impl MockIndex {
@@ -708,7 +737,13 @@ mod tests {
                 scan_called: Mutex::new(false),
                 batches,
                 ordered: false,
+                num_rows: Precision::Absent,
             }
+        }
+
+        fn with_num_rows(mut self, num_rows: Precision<usize>) -> Self {
+            self.num_rows = num_rows;
+            self
         }
 
         fn ordered(mut self) -> Self {
@@ -752,8 +787,8 @@ mod tests {
             Ok(Box::pin(stream))
         }
 
-        fn statistics(&self) -> Statistics {
-            Statistics::new_unknown(&self.schema)
+        fn statistics(&self, _filters: &[Expr]) -> Statistics {
+            Statistics::new_unknown(&self.schema).with_num_rows(self.num_rows)
         }
     }
 
@@ -1238,6 +1273,107 @@ mod tests {
         let join_count = count_joins(&exec.input);
         assert_eq!(join_count, 4, "Expected 4 joins for 5 indexes");
 
+        Ok(())
+    }
+
+    /// Builds an AND of single-column mock indexes, one per estimate, in query order.
+    /// Arm `i` filters on `a = i` so leaves can be identified in the plan.
+    fn and_with_estimates(estimates: Vec<Precision<usize>>) -> Result<Vec<IndexFilter>> {
+        let arms = estimates
+            .into_iter()
+            .enumerate()
+            .map(|(i, num_rows)| {
+                let batch = RecordBatch::try_from_iter(vec![(
+                    PK_COL,
+                    Arc::new(UInt64Array::from(vec![1, 2, 3])) as _,
+                )])?;
+                Ok(IndexFilter::Single {
+                    index: Arc::new(MockIndex::new(vec![batch]).with_num_rows(num_rows))
+                        as Arc<dyn Index>,
+                    filter: col("a").eq(lit(i32::try_from(i).unwrap())),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(vec![IndexFilter::And(arms)])
+    }
+
+    /// Returns the arm numbers (`a = N`) of the `IndexScanExec` leaves, left to right.
+    fn leaf_arms(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
+        if plan.downcast_ref::<IndexScanExec>().is_some() {
+            let line = datafusion::physical_plan::displayable(plan.as_ref())
+                .one_line()
+                .to_string();
+            let arm = line
+                .split("a = Int32(")
+                .nth(1)
+                .and_then(|rest| rest.split(')').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("unexpected scan display: {line}"));
+            return vec![arm];
+        }
+        plan.children().into_iter().flat_map(leaf_arms).collect()
+    }
+
+    #[tokio::test]
+    async fn test_and_orders_arms_by_estimated_rows() -> Result<()> {
+        let indexes = and_with_estimates(vec![
+            Precision::Inexact(1000),
+            Precision::Exact(10),
+            Precision::Absent,
+        ])?;
+        let fetcher = Arc::new(MockRecordFetcher::new().with_data());
+        let schema = fetcher.schema();
+        let exec =
+            RecordFetchExec::try_new(indexes, None, fetcher.clone(), schema, UnionMode::Parallel)?;
+
+        // Smallest estimate first, then 1000, then the unknown arm.
+        assert_eq!(leaf_arms(&exec.input), vec![1, 0, 2]);
+
+        // Results are unchanged by the reordering.
+        let task_ctx = Arc::new(TaskContext::default());
+        let mut stream = exec.execute(0, task_ctx)?;
+        let mut returned = 0;
+        while let Some(batch) = stream.next().await {
+            returned += batch?.num_rows();
+        }
+        assert_eq!(returned, 3);
+        assert_eq!(fetcher.rows_fetched(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_and_keeps_query_order_when_all_unknown() -> Result<()> {
+        let indexes = and_with_estimates(vec![Precision::Absent; 3])?;
+        let fetcher = Arc::new(MockRecordFetcher::new());
+        let schema = fetcher.schema();
+        let exec = RecordFetchExec::try_new(indexes, None, fetcher, schema, UnionMode::Parallel)?;
+
+        assert_eq!(leaf_arms(&exec.input), vec![0, 1, 2]);
+        Ok(())
+    }
+
+    /// A nested AND is ordered by the statistics of its join plan, not by its index.
+    #[tokio::test]
+    async fn test_and_orders_nested_and_by_plan_statistics() -> Result<()> {
+        let Some(IndexFilter::And(arms)) = and_with_estimates(vec![
+            Precision::Exact(1000),
+            Precision::Exact(10),
+            Precision::Exact(20),
+        ])?
+        .pop() else {
+            unreachable!()
+        };
+        // Query order: a=0 (1000 rows), then the nested join of a=1 (10) and a=2 (20).
+        let indexes = vec![IndexFilter::And(vec![
+            arms[0].clone(),
+            IndexFilter::And(vec![arms[2].clone(), arms[1].clone()]),
+        ])];
+        let fetcher = Arc::new(MockRecordFetcher::new());
+        let schema = fetcher.schema();
+        let exec = RecordFetchExec::try_new(indexes, None, fetcher, schema, UnionMode::Parallel)?;
+
+        // The nested join (at most 20 rows) comes first, itself ordered 10 before 20.
+        assert_eq!(leaf_arms(&exec.input), vec![1, 2, 0]);
         Ok(())
     }
 
