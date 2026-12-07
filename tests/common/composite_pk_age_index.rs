@@ -8,6 +8,7 @@ use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::physical_plan::Statistics;
 use datafusion::scalar::ScalarValue;
+use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_index_provider::physical_plan::Index;
 
@@ -147,7 +148,14 @@ impl Index for CompositePkAgeIndex {
         )?))
     }
 
-    fn statistics(&self, _filters: &[Expr]) -> Statistics {
-        Statistics::new_unknown(self.index_schema().as_ref())
+    fn statistics(&self, filters: &[Expr]) -> Statistics {
+        let rows: usize = self
+            .create_data_from_filters(filters, None)
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        let mut stats = Statistics::new_unknown(self.index_schema().as_ref());
+        stats.num_rows = Precision::Exact(rows);
+        stats
     }
 }

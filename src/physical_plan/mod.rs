@@ -173,5 +173,9 @@ pub trait Index: fmt::Debug + Send + Sync + 'static {
     /// `Precision::Exact` when the count is known, `Precision::Inexact` for an
     /// estimate, and return `Statistics::new_unknown(&self.index_schema())` when
     /// nothing is known (such arms keep their query order, after the known ones).
+    ///
+    /// This is called at planning time, possibly several times per query (by this crate
+    /// and by the `DataFusion` optimizer), so it should be cheap: return unknown statistics
+    /// rather than doing expensive work.
     fn statistics(&self, filters: &[Expr]) -> Statistics;
 }
