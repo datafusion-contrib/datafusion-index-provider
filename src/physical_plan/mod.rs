@@ -166,6 +166,12 @@ pub trait Index: fmt::Debug + Send + Sync + 'static {
         limit: Option<usize>,
     ) -> Result<SendableRecordBatchStream, DataFusionError>;
 
-    /// Provides statistics for the index data.
-    fn statistics(&self) -> Statistics;
+    /// Estimates the primary keys that `scan(filters, ..)` would return.
+    ///
+    /// `num_rows` is the key estimate used for planning: `AND` arms are joined most
+    /// selective first (smallest `num_rows` as the hash join build side). Use
+    /// `Precision::Exact` when the count is known, `Precision::Inexact` for an
+    /// estimate, and return `Statistics::new_unknown(&self.index_schema())` when
+    /// nothing is known (such arms keep their query order, after the known ones).
+    fn statistics(&self, filters: &[Expr]) -> Statistics;
 }

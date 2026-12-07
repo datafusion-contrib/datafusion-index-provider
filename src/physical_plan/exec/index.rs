@@ -19,6 +19,7 @@ use crate::physical_plan::Index;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::Statistics;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
@@ -26,6 +27,7 @@ use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::Boundedness;
 use datafusion::physical_plan::expressions::{Column, PhysicalSortExpr};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{
     execution_plan::EmissionType, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
     PhysicalExpr, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
@@ -171,6 +173,20 @@ impl ExecutionPlan for IndexScanExec {
         Some(self.metrics.clone_inner())
     }
 
+    /// Reports the index estimate for this scan's filters, capped by the limit.
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>, DataFusionError> {
+        let stats = self.index.statistics(&self.filters);
+        // `with_fetch` turns an unknown count into `Inexact(limit)`: keep it unknown.
+        if stats.num_rows.get_value().is_none() {
+            return Ok(Arc::new(stats));
+        }
+        Ok(Arc::new(stats.with_fetch(self.limit, 0, 1)?))
+    }
+
     fn apply_expressions(
         &self,
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion, DataFusionError>,
@@ -270,8 +286,10 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::stats::Precision;
     use datafusion::common::Statistics;
     use datafusion::physical_plan::memory::MemoryStream;
+    use datafusion::physical_plan::statistics::StatisticsContext;
     use std::any::Any;
     use std::sync::Mutex;
 
@@ -280,6 +298,7 @@ mod tests {
         schema: SchemaRef,
         scan_called: Mutex<bool>,
         scan_schema: Option<SchemaRef>,
+        num_rows: Precision<usize>,
     }
 
     impl MockIndex {
@@ -288,7 +307,13 @@ mod tests {
                 schema: Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)])),
                 scan_called: Mutex::new(false),
                 scan_schema: None,
+                num_rows: Precision::Absent,
             }
+        }
+
+        fn with_num_rows(mut self, num_rows: Precision<usize>) -> Self {
+            self.num_rows = num_rows;
+            self
         }
 
         /// Makes `scan` return a stream whose schema differs from `index_schema()`.
@@ -331,8 +356,14 @@ mod tests {
             Ok(Box::pin(stream))
         }
 
-        fn statistics(&self) -> Statistics {
-            Statistics::new_unknown(&self.schema)
+        fn statistics(&self, filters: &[Expr]) -> Statistics {
+            // Mimic a filter-aware estimate: one key per filter, on top of the base count.
+            let extra = filters.len();
+            Statistics::new_unknown(&self.schema).with_num_rows(match self.num_rows {
+                Precision::Exact(n) => Precision::Exact(n + extra),
+                Precision::Inexact(n) => Precision::Inexact(n + extra),
+                Precision::Absent => Precision::Absent,
+            })
         }
     }
 
@@ -396,5 +427,48 @@ mod tests {
             Err(e) => panic!("unexpected error variant: {e:?}"),
             Ok(_) => panic!("expected an error"),
         }
+    }
+
+    #[test]
+    fn test_index_scan_exec_statistics_use_filters() -> datafusion::common::Result<()> {
+        let index = Arc::new(MockIndex::new().with_num_rows(Precision::Exact(10)));
+        let schema = index.index_schema();
+        let filters = vec![datafusion::logical_expr::col("a").eq(datafusion::logical_expr::lit(1))];
+        let exec = IndexScanExec::try_new(index, filters, None, schema)?;
+
+        let stats = StatisticsContext::new().compute(&exec, &StatisticsArgs::new())?;
+        // The index saw the one filter, so it reported 10 + 1.
+        assert_eq!(stats.num_rows, Precision::Exact(11));
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_scan_exec_statistics_unknown() -> datafusion::common::Result<()> {
+        let index = Arc::new(MockIndex::new());
+        let schema = index.index_schema();
+        let exec = IndexScanExec::try_new(index, vec![], None, schema)?;
+
+        let stats = StatisticsContext::new().compute(&exec, &StatisticsArgs::new())?;
+        assert_eq!(stats.num_rows, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_scan_exec_statistics_capped_by_limit() -> datafusion::common::Result<()> {
+        for (num_rows, expected) in [
+            (Precision::Exact(10), Precision::Exact(3)),
+            (Precision::Inexact(10), Precision::Inexact(3)),
+            // Below the limit: unchanged.
+            (Precision::Exact(2), Precision::Exact(2)),
+            (Precision::Absent, Precision::Absent),
+        ] {
+            let index = Arc::new(MockIndex::new().with_num_rows(num_rows));
+            let schema = index.index_schema();
+            let exec = IndexScanExec::try_new(index, vec![], Some(3), schema)?;
+
+            let stats = StatisticsContext::new().compute(&exec, &StatisticsArgs::new())?;
+            assert_eq!(stats.num_rows, expected, "estimate {num_rows:?}");
+        }
+        Ok(())
     }
 }
