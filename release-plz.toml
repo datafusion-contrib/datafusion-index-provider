@@ -20,9 +20,9 @@
 # Only release when merging a release PR, not on every push to main
 release_always = false
 
-# Enable git releases with draft mode
+# Enable git releases, published right away (not as drafts)
 git_release_enable = true
-git_release_draft = true
+git_release_draft = false
 
 # Create draft pull requests for review
 pr_draft = true
