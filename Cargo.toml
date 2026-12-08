@@ -1,6 +1,6 @@
 [package]
 name = "datafusion-index-provider"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A Rust crate that adds index-based query acceleration to DataFusion TableProviders"
 license = "Apache-2.0"
